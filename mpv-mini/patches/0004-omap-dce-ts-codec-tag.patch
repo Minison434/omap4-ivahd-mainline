@@ -1,0 +1,48 @@
+omap_dce: dispatch on codec_id when the codec tag is unknown (MPEG-TS, HLS)
+
+License: LGPL-2.1-or-later, same as the patched file.
+Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/video/decode/vd_omap_dce.c b/video/decode/vd_omap_dce.c
+index ff160f5..9e21202 100644
+--- a/video/decode/vd_omap_dce.c
++++ b/video/decode/vd_omap_dce.c
+@@ -370,7 +370,9 @@ static bool init(struct mp_filter *vd)
+     case MKTAG('W','M','V','3'):
+         ctx->codecId = AV_CODEC_ID_WMV3;
+         break;
+-    case 0:
++    /* mpegts/HLS puts the stream type (e.g. 0x1b) into codec_tag,
++     * so the tag is not usable there: dispatch on codec_id instead. */
++    default:
+         switch (ctx->codec->codec_id) {
+         case AV_CODEC_ID_H264:
+         case AV_CODEC_ID_MPEG4:
+@@ -381,14 +383,21 @@ static bool init(struct mp_filter *vd)
+             ctx->codecId = ctx->codec->codec_id;
+             break;
+         default:
+-            MP_ERR(vd, "Unsupported codec id: %d ------\n",
+-                   ctx->codec->codec_id);
++            if (ctx->codec->codec_tag == 0) {
++                MP_ERR(vd, "Unsupported codec id: %d ------\n",
++                       ctx->codec->codec_id);
++            } else {
++                MP_ERR(vd, "Unsupported codec id: %08x, tag: '%4s' ------\n",
++                       ctx->codec->codec_tag, (char *)&ctx->codec->codec_tag);
++            }
+             return false;
+         }
+         break;
+-    default:
+-        MP_ERR(vd, "Unsupported codec id: %08x, tag: '%4s' ------\n",
+-               ctx->codec->codec_tag, (char *)&ctx->codec->codec_tag);
++    }
++
++    if (ctx->codec->disp_w < 16 || ctx->codec->disp_h < 16) {
++        MP_ERR(vd, "Unknown video size %dx%d\n",
++               ctx->codec->disp_w, ctx->codec->disp_h);
+         return false;
+     }
+ 

@@ -1,0 +1,28 @@
+This repository contains parts under different licenses. The license of a file
+is the one in its own header; where there is no header, this table applies.
+Full texts are in LICENSES/.
+
+Path                                   License
+-------------------------------------  ----------------------------------------
+kernel/rpmsg/                          GPL-2.0 (some headers are BSD-3-Clause or
+                                       dual GPL-2.0 / BSD-3-Clause, the uAPI
+                                       header carries Linux-syscall-note; see
+                                       the SPDX line of each file)
+kernel/remoteproc/                     GPL-2.0-only
+dts/                                   GPL-2.0-only
+mpv-mini/patches/                      LGPL-2.1-or-later, as the mpv files they
+                                       change (mpv as a whole is GPL-2.0-or-later
+                                       by default)
+                                       exception: two structures copied from
+                                       omap_drm.h in patch 0003 are GPL-2.0
+                                       WITH Linux-syscall-note
+mpv-mini/test/                         Apache-2.0
+scripts/                               Apache-2.0
+docs/                                  Apache-2.0
+README.md, README.ru.md, THIRD-PARTY.md,
+NOTICE, LICENSE                        Apache-2.0
+
+libdce, libmmrpc, FFmpeg, mpv-mini and the IPU firmware are not part of this
+repository. They keep their own licenses (see THIRD-PARTY.md).
+
+SPDX-License-Identifier: Apache-2.0 (this file)

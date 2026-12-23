@@ -1,0 +1,374 @@
+omap_dce: fix the leak of frame buffers dropped before display
+
+License: LGPL-2.1-or-later, same as the patched files.
+Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/filters/filter.c b/filters/filter.c
+index eb757f5..cb7b83d 100644
+--- a/filters/filter.c
++++ b/filters/filter.c
+@@ -741,6 +741,12 @@ void mp_filter_graph_interrupt(struct mp_filter *f)
+     atomic_store(&r->interrupt_flag, true);
+ }
+ 
++void mp_filter_retry_later(struct mp_filter *f)
++{
++    mp_filter_wakeup(f);
++    mp_filter_graph_interrupt(f->in->runner->root_filter);
++}
++
+ void mp_filter_free_children(struct mp_filter *f)
+ {
+     while(f->in->num_children)
+diff --git a/filters/filter.h b/filters/filter.h
+index 35a4afa..1a9cd73 100644
+--- a/filters/filter.h
++++ b/filters/filter.h
+@@ -440,6 +440,10 @@ void mp_filter_graph_set_max_run_time(struct mp_filter *root, double seconds);
+ // Can be called on the root filter only.
+ void mp_filter_graph_interrupt(struct mp_filter *root);
+ 
++// Run process() again later: it is called on the next pass of the graph, not
++// immediately, so that the player gets a chance to release frames.
++void mp_filter_retry_later(struct mp_filter *f);
++
+ // Create a root dummy filter with no inputs or outputs. This fulfills the
+ // following functions:
+ // - creating a new filter graph (attached to the root filter)
+diff --git a/video/decode/vd_omap_dce.c b/video/decode/vd_omap_dce.c
+index 8c16fa8..de7f951 100644
+--- a/video/decode/vd_omap_dce.c
++++ b/video/decode/vd_omap_dce.c
+@@ -60,6 +60,9 @@
+ #include "video/csputils.h"
+ #include "video/out/vo.h"
+ #include "video/out/drm_common.h"
++#include "video/out/cx_fbpool.h"
++#include "input/input.h"
++#include "osdep/timer.h"
+ 
+ #define ALIGN2(value, align) (((value) + ((1 << (align)) - 1)) & ~((1 << (align)) - 1))
+ 
+@@ -97,6 +100,7 @@ typedef struct omap_dce_ctx {
+     int framedrop_flags;
+     bool force_eof;
+     bool flushed;
++    struct cx_stall stall;
+ 
+     Engine_Handle              codecEngine;
+     VIDDEC3_Handle             codecHandle;
+@@ -614,7 +618,6 @@ static bool init(struct mp_filter *vd)
+             goto fail;
+         }
+         ctx->frameBuffers[i]->index = i;
+-        ctx->frameBuffers[i]->locked = false;
+         ctx->frameBuffers[i]->free = true;
+ 
+         ctx->bufferedPts[i].pts = MP_NOPTS_VALUE;
+@@ -765,16 +768,18 @@ static void flush_all(struct mp_filter *vd)
+             struct framebuffer *f = (struct framebuffer *)ctx->codecOutputArgs->freeBufID[i];
+             dce_buf_unlock(1, (size_t *)&(f->dma_buf));
+             f->free = true;
+-            f->locked = false;
+         }
+     } while (codecError != XDM_EFAIL);
+ 
+-    ctx->vo->driver->control(ctx->vo, VOCTRL_RESET, NULL);
+-
++    // Buffers the codec still held: after XDM_FLUSH it holds nothing.
++    // img_refs and ref_count stay as they are: the player and the VO own them.
++    // No VOCTRL_RESET here: flush runs on the decoder thread (fb_queue race).
+     for (int j = 0; j < ctx->numFrameBuffers; j++) {
+-       if (ctx->frameBuffers[j]->locked)
+-           ctx->frameBuffers[j]->locked = false;
+-       ctx->frameBuffers[j]->ref_count = 0;
++        struct framebuffer *f = ctx->frameBuffers[j];
++        if (!f->free) {
++            dce_buf_unlock(1, (size_t *)&(f->dma_buf));
++            f->free = true;
++        }
+     }
+ 
+     memset(ctx->codecOutputArgs->outputID, 0, sizeof(ctx->codecOutputArgs->outputID));
+@@ -812,6 +817,22 @@ static int control(struct mp_filter *vd, enum dec_ctrl cmd, void *arg)
+     return CONTROL_UNKNOWN;
+ }
+ 
++// Called from the VO or player thread: atomics only.
++static void cx_img_release(void *arg)
++{
++    cx_fb_img_unref(&((struct framebuffer *)arg)->img_refs);
++}
++
++static bool has_reusable_buffer(vd_omap_dce_ctx *ctx)
++{
++    for (int i = 0; i < ctx->numFrameBuffers; i++) {
++        if (cx_fb_reusable(ctx->frameBuffers[i]->free, &ctx->frameBuffers[i]->img_refs,
++                           &ctx->frameBuffers[i]->ref_count))
++            return true;
++    }
++    return false;
++}
++
+ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct mp_frame *out_frame)
+ {
+     vd_omap_dce_ctx *ctx = vd->priv;
+@@ -825,10 +846,10 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+         return -1;
+ 
+     for (i = 0; i < ctx->numFrameBuffers; i++) {
+-        if (ctx->frameBuffers[i]->free && !ctx->frameBuffers[i]->locked) {
++        if (cx_fb_reusable(ctx->frameBuffers[i]->free, &ctx->frameBuffers[i]->img_refs,
++                           &ctx->frameBuffers[i]->ref_count)) {
+             dce_buf_lock(1, (size_t *)&(ctx->frameBuffers[i]->dma_buf));
+             ctx->frameBuffers[i]->free = false;
+-            ctx->frameBuffers[i]->ref_count = 0;
+             fb = ctx->frameBuffers[i];
+             break;
+         }
+@@ -945,7 +966,6 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+     int outIndex = -1;
+     for (i = 0; ctx->codecOutputArgs->outputID[i]; i++) {
+         struct framebuffer *f = (struct framebuffer *)ctx->codecOutputArgs->outputID[i];
+-        f->locked = true;
+         outIndex = i;
+         break;
+     }
+@@ -1005,13 +1025,26 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+         MP_WARN(vd, "repeatFirstFieldFlag\n");
+     }
+ 
+-    *out_frame = MAKE_FRAME(MP_FRAME_VIDEO, mpi);
++    // The frame goes to the player: the buffer ref lives as long as the mp_image.
++    cx_fb_img_ref(&fb->img_refs);
++    struct mp_image *ref = mp_image_new_custom_ref(mpi, fb, cx_img_release);
++    talloc_free(mpi);
++    if (!ref) {
++        cx_fb_img_unref(&fb->img_refs);
++        MP_ERR(vd, "Failed to create frame reference\n");
++        ctx->force_eof = true;
++        return -1;
++    }
++
++    *out_frame = MAKE_FRAME(MP_FRAME_VIDEO, ref);
+ 
+     return 0;
+ }
+ 
+ static void process(struct mp_filter *vd)
+ {
++    vd_omap_dce_ctx *ctx = vd->priv;
++
+     if (!mp_pin_in_needs_data(vd->ppins[1]))
+         return;
+ 
+@@ -1034,6 +1067,35 @@ static void process(struct mp_filter *vd)
+         return;
+     }
+ 
++    if (!has_reusable_buffer(ctx)) {
++        // No free buffer: put the packet back on the input, do not drop it.
++        mp_pin_out_unread(vd->ppins[0], frame);
++        if (ctx->force_eof)
++            return;
++        if (cx_stall_expired(&ctx->stall, mp_time_us())) {
++            int held_codec = 0, held_player = 0, held_vo = 0;
++            for (int i = 0; i < ctx->numFrameBuffers; i++) {
++                struct framebuffer *f = ctx->frameBuffers[i];
++                if (!f->free)
++                    held_codec++;
++                if (atomic_load(&f->img_refs) > 0)
++                    held_player++;
++                if (atomic_load(&f->ref_count) > 0)
++                    held_vo++;
++            }
++            MP_ERR(vd, "No free video buffer for 2 s: codec %d, player %d, VO %d; quitting\n",
++                   held_codec, held_player, held_vo);
++            ctx->force_eof = true;
++            mp_input_queue_cmd(ctx->vo->input_ctx,
++                mp_input_parse_cmd(ctx->vo->input_ctx, bstr0("quit 1"), "vd_omap_dce"));
++            return;
++        }
++        mp_sleep_us(5000);
++        mp_filter_retry_later(vd);
++        return;
++    }
++    cx_stall_reset(&ctx->stall);
++
+     int ret = decode_packet(vd, pkt, &frame);
+     if (ret == AVERROR(EAGAIN)) {
+         mp_frame_unref(&frame);
+@@ -1057,6 +1119,8 @@ static void reset(struct mp_filter *vd)
+ {
+     vd_omap_dce_ctx *ctx = vd->priv;
+ 
++    cx_stall_reset(&ctx->stall);
++
+     if (!ctx->flushed) {
+         flush_all(vd);
+         ctx->flushed = true;
+@@ -1067,10 +1131,6 @@ static void reset(struct mp_filter *vd)
+ 
+ static void destroy(struct mp_filter *vd)
+ {
+-    vd_omap_dce_ctx *ctx = vd->priv;
+-
+-    ctx->vo->driver->control(ctx->vo, VOCTRL_RESET, NULL);
+-
+     uninit(vd);
+ }
+ 
+diff --git a/video/out/cx_fbpool.h b/video/out/cx_fbpool.h
+new file mode 100644
+index 0000000..0cc708c
+--- /dev/null
++++ b/video/out/cx_fbpool.h
+@@ -0,0 +1,72 @@
++/*
++ * Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
++ * For use in mpv (Copyright mpv developers).
++ *
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ *
++ * OMAP frame buffer accounting. Plain C, no mpv headers:
++ * this file is tested on its own by test/cx_fbpool_test.c.
++ *
++ * A buffer may be handed to the codec if:
++ *  - the codec does not hold it (codec_free);
++ *  - no live mp_image references it (img_refs == 0);
++ *  - it is not in the VO queue (vo_refs == 0).
++ */
++
++#ifndef CX_FBPOOL_H
++#define CX_FBPOOL_H
++
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++static inline void cx_fb_img_ref(atomic_int *img_refs)
++{
++    atomic_fetch_add(img_refs, 1);
++}
++
++static inline void cx_fb_img_unref(atomic_int *img_refs)
++{
++    atomic_fetch_sub(img_refs, 1);
++}
++
++static inline void cx_fb_vo_ref(atomic_int *vo_refs)
++{
++    atomic_fetch_add(vo_refs, 1);
++}
++
++static inline void cx_fb_vo_unref(atomic_int *vo_refs)
++{
++    atomic_fetch_sub(vo_refs, 1);
++}
++
++static inline bool cx_fb_reusable(bool codec_free, atomic_int *img_refs, atomic_int *vo_refs)
++{
++    return codec_free && atomic_load(img_refs) == 0 && atomic_load(vo_refs) == 0;
++}
++
++// Stall detector: for how long there has been no free buffer.
++// A gap of more than 500 ms between retries starts a new series.
++struct cx_stall {
++    int64_t start_us, last_us;
++    bool active;
++};
++
++static inline bool cx_stall_expired(struct cx_stall *s, int64_t now_us)
++{
++    if (!s->active || now_us - s->last_us > 500000) {
++        s->start_us = now_us;
++        s->active = true;
++    }
++    s->last_us = now_us;
++    return now_us - s->start_us >= 2000000;
++}
++
++static inline void cx_stall_reset(struct cx_stall *s)
++{
++    s->active = false;
++    s->start_us = 0;
++    s->last_us = 0;
++}
++
++#endif
+diff --git a/video/out/drm_common.h b/video/out/drm_common.h
+index 4766899..9213196 100644
+--- a/video/out/drm_common.h
++++ b/video/out/drm_common.h
+@@ -18,6 +18,7 @@
+ #ifndef MP_VT_SWITCHER_H
+ #define MP_VT_SWITCHER_H
+ 
++#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+@@ -43,10 +44,10 @@ struct framebuffer {
+     uint32_t handle;
+     uint8_t *map;
+     uint32_t id;
+-    bool locked;
+     bool free;
+     int index;
+-    int ref_count;
++    atomic_int img_refs;   // live mp_images on this buffer
++    atomic_int ref_count;  // entries in the VO queue
+ };
+ 
+ struct drm_mode {
+diff --git a/video/out/vo_drm_omap.c b/video/out/vo_drm_omap.c
+index b927eaf..77eace4 100644
+--- a/video/out/vo_drm_omap.c
++++ b/video/out/vo_drm_omap.c
+@@ -28,6 +28,7 @@
+ #include "common/msg.h"
+ #include "drm_atomic.h"
+ #include "drm_common.h"
++#include "video/out/cx_fbpool.h"
+ #include "osdep/timer.h"
+ #include "sub/osd.h"
+ #include "sub/draw_bmp.h"
+@@ -100,7 +101,8 @@ static struct framebuffer *setup_framebuffer(struct vo *vo, int width, int heigh
+     uint32_t handles[4] = { 0 }, pitches[4] = { 0 }, offsets[4] = { 0 };
+     uint32_t drm_format;
+ 
+-    struct framebuffer *fb = talloc_zero(drm, struct framebuffer);
++    // Never freed on purpose: an mp_image may be released after the VO uninit.
++    struct framebuffer *fb = talloc_zero(NULL, struct framebuffer);
+     fb->width = width;
+     fb->height = height;
+     fb->fd = drm->fd;
+@@ -269,7 +271,7 @@ static void enqueue_frame(struct vo *vo, struct framebuffer *fb)
+     struct drm_frame *new_frame = talloc(p, struct drm_frame);
+     new_frame->fb = fb;
+     if (vo->hwdec) {
+-        fb->ref_count++;
++        cx_fb_vo_ref(&fb->ref_count);
+     }
+     MP_TARRAY_APPEND(p, p->fb_queue, p->fb_queue_len, new_frame);
+ }
+@@ -280,9 +282,7 @@ static void dequeue_frame(struct vo *vo)
+     struct drm_frame *frame = p->fb_queue[0];
+ 
+     if (vo->hwdec) {
+-        if (--frame->fb->ref_count == 0) {
+-            frame->fb->locked = false;
+-        }
++        cx_fb_vo_unref(&frame->fb->ref_count);
+     }
+     talloc_free(frame);
+     MP_TARRAY_REMOVE_AT(p->fb_queue, p->fb_queue_len, 0);
+@@ -568,7 +568,6 @@ static int preinit(struct vo *vo)
+             MP_ERR(vo, "Failed to allocate OSD buffer\n");
+             goto err;
+         }
+-        p->osd_buf->locked = false;
+     }
+ 
+     struct drm_atomic_context *atomic_ctx = drm->atomic_context;

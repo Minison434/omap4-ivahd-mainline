@@ -1,0 +1,95 @@
+remoteproc/omap: place vrings and vdev buffer in a reserved, IOMMU-mapped window
+
+Without this the IPU firmware crashes: its resource table asks for vrings with
+da = ANY, the core takes them from CMA and the IPU IOMMU does not map them.
+The patch registers carveouts in memory-region[1] with da == physical address.
+
+Base: drivers/remoteproc/omap_remoteproc.c from Linux 7.1.5.
+License: GPL-2.0-only, same as the patched file.
+Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/remoteproc/omap_remoteproc.c
++++ b/drivers/remoteproc/omap_remoteproc.c
+@@ -756,7 +756,81 @@
+ 	return NULL;
+ }
+ 
++static int omap_rproc_vring_alloc(struct rproc *rproc,
++				struct rproc_mem_entry *mem)
++{
++	void *va;
++
++	va = memremap(mem->dma, mem->len, MEMREMAP_WC);
++	if (!va)
++		return -ENOMEM;
++
++	mem->va = va;
++
++	return 0;
++}
++
++static int omap_rproc_vring_release(struct rproc *rproc,
++				  struct rproc_mem_entry *mem)
++{
++	memunmap(mem->va);
++
++	return 0;
++}
++
++/*
++ * Register vring/vdev buffer carveouts inside the IPC_VRING devmem window
++ * (memory-region[1]): da == pa == rmem->base, which the IOMMU
++ * already maps through the firmware resource table devmem entry.
++ */
++static int omap_rproc_prepare(struct rproc *rproc)
++{
++	struct device *dev = rproc->dev.parent;
++	struct device_node *np;
++	struct reserved_mem *rmem;
++	struct rproc_mem_entry *mem;
++	static const struct {
++		const char *name;
++		u32 off;
++		size_t len;
++		bool map;
++	} cos[] = {
++		{ "vdev0vring0", 0x0,    0x4000,  true },
++		{ "vdev0vring1", 0x4000, 0x4000,  true },
++		{ "vdev0buffer", 0x8000, 0xf8000, false },
++	};
++	int i;
++
++	np = of_parse_phandle(dev->of_node, "memory-region", 1);
++	if (!np) {
++		dev_warn(dev, "no memory-region[1] for vrings\n");
++		return 0;
++	}
++	rmem = of_reserved_mem_lookup(np);
++	of_node_put(np);
++	if (!rmem) {
++		dev_warn(dev, "vring reserved memory not found\n");
++		return 0;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(cos); i++) {
++		mem = rproc_mem_entry_init(dev, NULL,
++				(dma_addr_t)rmem->base + cos[i].off,
++				cos[i].len, (u32)rmem->base + cos[i].off,
++				cos[i].map ? omap_rproc_vring_alloc : NULL,
++				cos[i].map ? omap_rproc_vring_release : NULL,
++				cos[i].name);
++		if (!mem)
++			return -ENOMEM;
++
++		rproc_add_carveout(rproc, mem);
++	}
++
++	return 0;
++}
++
+ static const struct rproc_ops omap_rproc_ops = {
++	.prepare	= omap_rproc_prepare,
+ 	.start		= omap_rproc_start,
+ 	.stop		= omap_rproc_stop,
+ 	.kick		= omap_rproc_kick,

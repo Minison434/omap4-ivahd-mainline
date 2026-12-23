@@ -1,0 +1,85 @@
+omap_dce: add --omap-dce-low-delay (decode order output)
+
+Status: builds; never checked on a screen.
+License: LGPL-2.1-or-later, same as the patched file.
+Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/video/decode/vd_omap_dce.c b/video/decode/vd_omap_dce.c
+index 9e21202..c051ada 100644
+--- a/video/decode/vd_omap_dce.c
++++ b/video/decode/vd_omap_dce.c
+@@ -73,6 +73,7 @@
+ #define OPT_BASE_STRUCT struct vd_omap_dce_params
+ 
+ struct vd_omap_dce_params {
++    bool low_delay;
+ };
+ 
+ struct vd_buffered_pts {
+@@ -83,10 +84,12 @@ struct vd_buffered_pts {
+ 
+ const struct m_sub_options vd_omap_dce_conf = {
+     .opts = (const m_option_t[]){
++        {"omap-dce-low-delay", OPT_BOOL(low_delay)},
+         {0}
+     },
+     .size = sizeof(struct vd_omap_dce_params),
+     .defaults = &(const struct vd_omap_dce_params){
++        .low_delay = false,
+     },
+ };
+ 
+@@ -120,6 +123,7 @@ typedef struct omap_dce_ctx {
+     int                        numFrameBuffers;
+     struct framebuffer         **frameBuffers;
+     struct vd_buffered_pts     *bufferedPts;
++    bool                       low_delay;
+     unsigned int               codecId;
+ 
+     struct mp_decoder public;
+@@ -310,6 +314,9 @@ static bool init(struct mp_filter *vd)
+     vd_omap_dce_ctx *ctx = vd->priv;
+ 
+     m_config_cache_update(ctx->opts_cache);
++    ctx->low_delay = ctx->opts->low_delay;
++    if (ctx->low_delay)
++        MP_VERBOSE(vd, "omap_dce: low delay enabled (decode order output)\n");
+ 
+     Engine_Error engineError;
+     Int32 codecError;
+@@ -450,7 +457,8 @@ static bool init(struct mp_filter *vd)
+     ctx->codecParams->dataEndianness = XDM_BYTE;
+     ctx->codecParams->forceChromaFormat = XDM_YUV_420SP;
+     ctx->codecParams->operatingMode = IVIDEO_DECODE_ONLY;
+-    ctx->codecParams->displayDelay = IVIDDEC3_DISPLAY_DELAY_AUTO;
++    ctx->codecParams->displayDelay = ctx->low_delay ? IVIDDEC3_DECODE_ORDER
++                                                    : IVIDDEC3_DISPLAY_DELAY_AUTO;
+     ctx->codecParams->displayBufsMode = IVIDDEC3_DISPLAYBUFS_EMBEDDED;
+     ctx->codecParams->inputDataMode = IVIDEO_ENTIREFRAME;
+     ctx->codecParams->outputDataMode = IVIDEO_ENTIREFRAME;
+@@ -899,6 +907,7 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+     }
+ 
+     bool pts_pushed = false;
++    int pts_index = -1;
+     for (int j = 0; j < ctx->numFrameBuffers; j++) {
+         if (ctx->bufferedPts[j].pts != MP_NOPTS_VALUE)
+             continue;
+@@ -908,6 +917,7 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+             ctx->bufferedPts[j].pts = mpkt->pts;
+         ctx->bufferedPts[j].dts = mpkt->dts;
+         ctx->bufferedPts[j].duration = mpkt->duration;
++        pts_index = j;
+         pts_pushed = true;
+         break;
+     }
+@@ -1009,6 +1019,8 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+         break;
+     }
+     if (outIndex == -1) {
++        if (ctx->low_delay && pts_index >= 0)
++            ctx->bufferedPts[pts_index].pts = MP_NOPTS_VALUE;
+         *out_frame = MP_NO_FRAME;
+         return 0;
+     }

@@ -1,0 +1,436 @@
+drm_omap: 180 degree rotation using TILER buffers (--drm-omap-rotate=180)
+
+License: LGPL-2.1-or-later, same as the patched files.
+Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+diff --git a/video/decode/vd_omap_dce.c b/video/decode/vd_omap_dce.c
+index de7f951..ff160f5 100644
+--- a/video/decode/vd_omap_dce.c
++++ b/video/decode/vd_omap_dce.c
+@@ -623,6 +623,16 @@ static bool init(struct mp_filter *vd)
+         ctx->bufferedPts[i].pts = MP_NOPTS_VALUE;
+     }
+ 
++    // TILER frame buffers (rotate=180): Y and UV are separate 2D tiled objects
++    if (ctx->numFrameBuffers > 0 && ctx->frameBuffers[0]->handle_uv) {
++        ctx->codecOutputBufs->descs[0].memType = XDM_MEMTYPE_TILED8;
++        ctx->codecOutputBufs->descs[0].bufSize.tileMem.width = ctx->frameWidth;
++        ctx->codecOutputBufs->descs[0].bufSize.tileMem.height = ctx->frameHeight;
++        ctx->codecOutputBufs->descs[1].memType = XDM_MEMTYPE_TILED16;
++        ctx->codecOutputBufs->descs[1].bufSize.tileMem.width = ctx->frameWidth;
++        ctx->codecOutputBufs->descs[1].bufSize.tileMem.height = ctx->frameHeight / 2;
++    }
++
+     ctx->flushed = true;
+ 
+     return true;
+@@ -704,6 +714,22 @@ static void uninit(struct mp_filter *vd)
+     dce_deinit();
+ }
+ 
++// Lock/unlock a frame buffer: one object for linear NV12, Y+UV for TILER.
++static int lock_fb(struct framebuffer *fb)
++{
++    size_t h[2] = { fb->dma_buf, fb->dma_buf_uv };
++    return fb->handle_uv ? dce_buf_lock(2, h) : dce_buf_lock(1, h);
++}
++
++static void unlock_fb(struct framebuffer *fb)
++{
++    size_t h[2] = { fb->dma_buf, fb->dma_buf_uv };
++    if (fb->handle_uv)
++        dce_buf_unlock(2, h);
++    else
++        dce_buf_unlock(1, h);
++}
++
+ static void unlockBuffer(struct mp_filter *vd, struct framebuffer *fb) {
+     vd_omap_dce_ctx *ctx = vd->priv;
+ 
+@@ -715,7 +741,7 @@ static void unlockBuffer(struct mp_filter *vd, struct framebuffer *fb) {
+         return;
+     }
+ 
+-    dce_buf_unlock(1, (size_t *)&(ctx->frameBuffers[fb->index]->dma_buf));
++    unlock_fb(ctx->frameBuffers[fb->index]);
+ 
+     ctx->frameBuffers[fb->index]->free = true;
+ }
+@@ -766,7 +792,7 @@ static void flush_all(struct mp_filter *vd)
+         }
+         for (i = 0; ctx->codecOutputArgs->freeBufID[i]; i++) {
+             struct framebuffer *f = (struct framebuffer *)ctx->codecOutputArgs->freeBufID[i];
+-            dce_buf_unlock(1, (size_t *)&(f->dma_buf));
++            unlock_fb(f);
+             f->free = true;
+         }
+     } while (codecError != XDM_EFAIL);
+@@ -777,7 +803,7 @@ static void flush_all(struct mp_filter *vd)
+     for (int j = 0; j < ctx->numFrameBuffers; j++) {
+         struct framebuffer *f = ctx->frameBuffers[j];
+         if (!f->free) {
+-            dce_buf_unlock(1, (size_t *)&(f->dma_buf));
++            unlock_fb(f);
+             f->free = true;
+         }
+     }
+@@ -848,7 +874,11 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+     for (i = 0; i < ctx->numFrameBuffers; i++) {
+         if (cx_fb_reusable(ctx->frameBuffers[i]->free, &ctx->frameBuffers[i]->img_refs,
+                            &ctx->frameBuffers[i]->ref_count)) {
+-            dce_buf_lock(1, (size_t *)&(ctx->frameBuffers[i]->dma_buf));
++            if (lock_fb(ctx->frameBuffers[i]) != 0) {
++                MP_ERR(vd, "dce_buf_lock failed (TILER full?)\n");
++                ctx->force_eof = true;
++                return -1;
++            }
+             ctx->frameBuffers[i]->free = false;
+             fb = ctx->frameBuffers[i];
+             break;
+@@ -914,7 +944,7 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+ 
+     ctx->codecOutputBufs->numBufs = 2;
+     ctx->codecOutputBufs->descs[0].buf = (XDAS_Int8 *)fb->dma_buf;
+-    ctx->codecOutputBufs->descs[1].buf = (XDAS_Int8 *)fb->dma_buf;
++    ctx->codecOutputBufs->descs[1].buf = fb->handle_uv ? (XDAS_Int8 *)fb->dma_buf_uv : (XDAS_Int8 *)fb->dma_buf;
+ 
+     memset(ctx->codecOutputArgs->outputID, 0, sizeof(ctx->codecOutputArgs->outputID));
+     memset(ctx->codecOutputArgs->freeBufID, 0, sizeof(ctx->codecOutputArgs->freeBufID));
+@@ -959,7 +989,7 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+ 
+     for (i = 0; ctx->codecOutputArgs->freeBufID[i]; i++) {
+         struct framebuffer *f = (struct framebuffer *)ctx->codecOutputArgs->freeBufID[i];
+-        dce_buf_unlock(1, (size_t *)&(f->dma_buf));
++        unlock_fb(f);
+         f->free = true;
+     }
+ 
+@@ -989,7 +1019,7 @@ static int decode_packet(struct mp_filter *vd, struct demux_packet *mpkt, struct
+     mpi->hw_surf = true;
+     mpi->planes[0] = fb->map;
+     mpi->stride[0] = fb->stride;
+-    mpi->planes[1] = fb->map + fb->width * fb->height;
++    mpi->planes[1] = fb->map_uv;
+     mpi->stride[1] = fb->stride;
+ 
+     int found_pts_index = -1;
+diff --git a/video/out/drm_common.h b/video/out/drm_common.h
+index 9213196..06d6102 100644
+--- a/video/out/drm_common.h
++++ b/video/out/drm_common.h
+@@ -43,6 +43,10 @@ struct framebuffer {
+     uint32_t size;
+     uint32_t handle;
+     uint8_t *map;
++    uint32_t handle_uv;   // != 0: TILER buffer made of two objects (Y, UV)
++    int dma_buf_uv;
++    uint8_t *map_uv;
++    uint32_t size_uv;
+     uint32_t id;
+     bool free;
+     int index;
+diff --git a/video/out/vo_drm_omap.c b/video/out/vo_drm_omap.c
+index 77eace4..26a1bac 100644
+--- a/video/out/vo_drm_omap.c
++++ b/video/out/vo_drm_omap.c
+@@ -29,6 +29,7 @@
+ #include "drm_atomic.h"
+ #include "drm_common.h"
+ #include "video/out/cx_fbpool.h"
++#include "options/m_option.h"
+ #include "osdep/timer.h"
+ #include "sub/osd.h"
+ #include "sub/draw_bmp.h"
+@@ -41,6 +42,33 @@
+ #define BYTES_PER_PIXEL 4
+ #define BITS_PER_PIXEL 32
+ 
++// Copies of the TILER GEM uAPI from omap_drm.h (C) 2011 Texas Instruments, Rob Clark. SPDX: GPL-2.0 WITH Linux-syscall-note
++struct cx_omap_gem_new {
++    union {
++        uint32_t bytes;
++        struct {
++            uint16_t width, height;
++        } tiled;
++    } size;
++    uint32_t flags;
++    uint32_t handle;
++    uint32_t pad;
++};
++
++struct cx_omap_gem_info {
++    uint32_t handle, pad;
++    uint64_t offset;
++    uint32_t size, pad2;
++};
++
++#define CX_OMAP_GEM_NEW  DRM_IOWR(DRM_COMMAND_BASE + 0x03, struct cx_omap_gem_new)
++#define CX_OMAP_GEM_INFO DRM_IOWR(DRM_COMMAND_BASE + 0x06, struct cx_omap_gem_info)
++
++#define CX_OMAP_BO_SCANOUT  0x1
++#define CX_OMAP_BO_WC       0x2
++#define CX_OMAP_BO_TILED_8  0x100
++#define CX_OMAP_BO_TILED_16 0x200
++
+ struct drm_frame {
+     struct framebuffer *fb;
+ };
+@@ -67,8 +95,11 @@ struct priv {
+     int front_buf;
+     int buf_count;
+     bool osd_changed;
++    int rotate;
+ };
+ 
++#define OPT_BASE_STRUCT struct priv
++
+ static void destroy_framebuffer(struct framebuffer *fb)
+ {
+     if (!fb)
+@@ -78,6 +109,19 @@ static void destroy_framebuffer(struct framebuffer *fb)
+         munmap(fb->map, fb->size);
+     }
+ 
++    if (fb->handle_uv) {
++        if (fb->map_uv) {
++            munmap(fb->map_uv, fb->size_uv);
++        }
++        if (fb->dma_buf_uv) {
++            close(fb->dma_buf_uv);
++        }
++        struct drm_mode_destroy_dumb uvreq = {
++            .handle = fb->handle_uv,
++        };
++        drmIoctl(fb->fd, DRM_IOCTL_MODE_DESTROY_DUMB, &uvreq);
++    }
++
+     if (fb->id) {
+         drmModeRmFB(fb->fd, fb->id);
+     }
+@@ -94,9 +138,99 @@ static void destroy_framebuffer(struct framebuffer *fb)
+     }
+ }
+ 
++// NV12 for rotate=180: Y and UV are two TILER 2D objects (no memset, CPU
++// access through TILER is slow and the pages are zeroed anyway).
++static struct framebuffer *setup_framebuffer_tiler(struct vo *vo, int width, int height)
++{
++    struct vo_drm_state *drm = vo->drm;
++    // Never freed on purpose: an mp_image may be released after the VO uninit.
++    struct framebuffer *fb = talloc_zero(NULL, struct framebuffer);
++    fb->width = width;
++    fb->height = height;
++    fb->fd = drm->fd;
++
++    struct cx_omap_gem_new yreq = { 0 };
++    yreq.size.tiled.width = width;
++    yreq.size.tiled.height = height;
++    yreq.flags = CX_OMAP_BO_SCANOUT | CX_OMAP_BO_WC | CX_OMAP_BO_TILED_8;
++    if (drmIoctl(drm->fd, CX_OMAP_GEM_NEW, &yreq) < 0) {
++        MP_ERR(vo, "Cannot create TILER Y buffer: %s\n", mp_strerror(errno));
++        goto err;
++    }
++    fb->handle = yreq.handle;
++
++    struct cx_omap_gem_new uvreq = { 0 };
++    uvreq.size.tiled.width = (width + 1) / 2;
++    uvreq.size.tiled.height = (height + 1) / 2;
++    uvreq.flags = CX_OMAP_BO_SCANOUT | CX_OMAP_BO_WC | CX_OMAP_BO_TILED_16;
++    if (drmIoctl(drm->fd, CX_OMAP_GEM_NEW, &uvreq) < 0) {
++        MP_ERR(vo, "Cannot create TILER UV buffer: %s\n", mp_strerror(errno));
++        goto err;
++    }
++    fb->handle_uv = uvreq.handle;
++
++    struct cx_omap_gem_info yinfo = { .handle = fb->handle };
++    if (drmIoctl(drm->fd, CX_OMAP_GEM_INFO, &yinfo) < 0) {
++        MP_ERR(vo, "Cannot get TILER Y info: %s\n", mp_strerror(errno));
++        goto err;
++    }
++    struct cx_omap_gem_info uvinfo = { .handle = fb->handle_uv };
++    if (drmIoctl(drm->fd, CX_OMAP_GEM_INFO, &uvinfo) < 0) {
++        MP_ERR(vo, "Cannot get TILER UV info: %s\n", mp_strerror(errno));
++        goto err;
++    }
++
++    fb->size = yinfo.size;
++    fb->size_uv = uvinfo.size;
++    fb->map = mmap(0, fb->size, PROT_READ | PROT_WRITE, MAP_SHARED,
++                   drm->fd, yinfo.offset);
++    if (fb->map == MAP_FAILED) {
++        fb->map = NULL;
++        MP_ERR(vo, "Cannot map TILER Y buffer: %s\n", mp_strerror(errno));
++        goto err;
++    }
++    fb->map_uv = mmap(0, fb->size_uv, PROT_READ | PROT_WRITE, MAP_SHARED,
++                      drm->fd, uvinfo.offset);
++    if (fb->map_uv == MAP_FAILED) {
++        fb->map_uv = NULL;
++        MP_ERR(vo, "Cannot map TILER UV buffer: %s\n", mp_strerror(errno));
++        goto err;
++    }
++
++    // omapdrm TILER pitch: 4096 aligned
++    fb->stride = (width + 4095) & ~4095;
++    uint32_t handles[4] = { fb->handle, fb->handle_uv }, pitches[4] = { fb->stride, fb->stride };
++    uint32_t offsets[4] = { 0 };
++    if (drmModeAddFB2(fb->fd, fb->width, fb->height, DRM_FORMAT_NV12,
++                      handles, pitches, offsets, &fb->id, 0))
++    {
++        MP_ERR(vo, "Cannot create framebuffer: %s\n", mp_strerror(errno));
++        goto err;
++    }
++
++    if (drmPrimeHandleToFD(fb->fd, fb->handle, DRM_CLOEXEC, &fb->dma_buf)) {
++        MP_ERR(vo, "Cannot export a dma-buf: %s\n", mp_strerror(errno));
++        goto err;
++    }
++    if (drmPrimeHandleToFD(fb->fd, fb->handle_uv, DRM_CLOEXEC, &fb->dma_buf_uv)) {
++        MP_ERR(vo, "Cannot export a UV dma-buf: %s\n", mp_strerror(errno));
++        goto err;
++    }
++
++    return fb;
++
++err:
++    destroy_framebuffer(fb);
++    return NULL;
++}
++
+ static struct framebuffer *setup_framebuffer(struct vo *vo, int width, int height, enum mp_imgfmt imgfmt)
+ {
+     struct vo_drm_state *drm = vo->drm;
++    struct priv *p = vo->priv;
++    if (imgfmt == IMGFMT_NV12 && p->rotate == 180)
++        return setup_framebuffer_tiler(vo, width, height);
++
+     struct drm_mode_create_dumb creq = { 0 };
+     uint32_t handles[4] = { 0 }, pitches[4] = { 0 }, offsets[4] = { 0 };
+     uint32_t drm_format;
+@@ -184,6 +318,9 @@ static struct framebuffer *setup_framebuffer(struct vo *vo, int width, int heigh
+         goto err;
+     }
+ 
++    if (imgfmt == IMGFMT_NV12)
++        fb->map_uv = fb->map + fb->width * fb->height;
++
+     memset(fb->map, 0, fb->size);
+ 
+     if (drmPrimeHandleToFD(fb->fd, fb->handle, DRM_CLOEXEC, &fb->dma_buf)) {
+@@ -341,7 +478,7 @@ static void draw_frame(struct vo *vo, struct vo_frame *frame)
+                        p->cur_frame->w, p->cur_frame->h,
+                        fb->stride,
+                        p->cur_frame->stride[0]);
+-            memcpy_pic(fb->map + fb->width * fb->height, p->cur_frame->planes[1],
++            memcpy_pic(fb->map_uv, p->cur_frame->planes[1],
+                        p->cur_frame->w, p->cur_frame->h / 2,
+                        fb->stride,
+                        p->cur_frame->stride[1]);
+@@ -381,7 +518,18 @@ static void draw_frame(struct vo *vo, struct vo_frame *frame)
+                  if (n == num_mod_rc - 1)
+                     --rh;
+ 
+-                 memcpy_pic(dst, src, rw * 4, rh, p->osd_buf->stride, osd_sub->stride[0]);
++                 if (p->rotate == 180) {
++                     // OSD plane is not rotated by the kernel: rotate the dirty rect here
++                     for (int y = 0; y < rh; y++) {
++                         const uint32_t *s = (const uint32_t *)((uint8_t *)src + y * osd_sub->stride[0]);
++                         int dy = (int)p->osd_buf->height - 1 - (rc.y0 + y);
++                         uint32_t *d = (uint32_t *)(p->osd_buf->map + dy * p->osd_buf->stride);
++                         for (int x = 0; x < rw; x++)
++                             d[(int)p->osd_buf->width - 1 - (rc.x0 + x)] = s[x];
++                     }
++                 } else {
++                     memcpy_pic(dst, src, rw * 4, rh, p->osd_buf->stride, osd_sub->stride[0]);
++                 }
+             }
+         }
+     }
+@@ -428,15 +576,25 @@ static void queue_flip(struct vo *vo, struct drm_frame *frame)
+         }
+     }
+ 
+-    drmModeSetPlane(drm->fd, atomic_ctx->drmprime_video_plane->id, drm->crtc_id, frame->fb->id, 0,
+-                    MP_ALIGN_DOWN(dst_x, 2),
+-                    MP_ALIGN_DOWN(dst_y, 2),
+-                    MP_ALIGN_DOWN(dst_w ,2),
+-                    MP_ALIGN_DOWN(dst_h, 2),
+-                    p->src.x0 << 16,
+-                    p->src.y0 << 16,
+-                    src_w << 16,
+-                    src_h << 16);
++    dst_x = MP_ALIGN_DOWN(dst_x, 2);
++    dst_y = MP_ALIGN_DOWN(dst_y, 2);
++    dst_w = MP_ALIGN_DOWN(dst_w, 2);
++    dst_h = MP_ALIGN_DOWN(dst_h, 2);
++    if (p->rotate == 180) {
++        dst_x = (int)drm->fb->width - dst_x - dst_w;
++        dst_y = (int)drm->fb->height - dst_y - dst_h;
++    }
++
++    if (drmModeSetPlane(drm->fd, atomic_ctx->drmprime_video_plane->id, drm->crtc_id, frame->fb->id, 0,
++                        dst_x,
++                        dst_y,
++                        dst_w,
++                        dst_h,
++                        p->src.x0 << 16,
++                        p->src.y0 << 16,
++                        src_w << 16,
++                        src_h << 16))
++        MP_WARN(vo, "Failed to set video plane: %s\n", mp_strerror(errno));
+ 
+     if (p->osd_changed) {
+         drmModeSetPlane(drm->fd, atomic_ctx->osd_plane->id, drm->crtc_id, p->osd_buf->id, 0,
+@@ -522,6 +680,27 @@ static void uninit(struct vo *vo)
+         talloc_free(p->primary_buf);
+     }
+ 
++    if (p->rotate == 180 && vo->drm && vo->drm->atomic_context &&
++        vo->drm->atomic_context->drmprime_video_plane)
++    {
++        struct vo_drm_state *drm = vo->drm;
++        drmModeAtomicReqPtr request = drmModeAtomicAlloc();
++        if (!request) {
++            MP_WARN(vo, "Failed to allocate DRM atomic request (rotation reset)\n");
++        } else {
++            int ret = drm_object_set_property(request, drm->atomic_context->drmprime_video_plane,
++                                              "rotation", DRM_MODE_ROTATE_0);
++            if (ret < 0)
++                MP_WARN(vo, "Could not reset rotation on video plane: %s\n", mp_strerror(ret));
++            else {
++                ret = drmModeAtomicCommit(drm->fd, request, 0, drm);
++                if (ret)
++                    MP_WARN(vo, "Failed to reset video plane rotation: %s\n", mp_strerror(ret));
++            }
++            drmModeAtomicFree(request);
++        }
++    }
++
+     vo_drm_uninit(vo);
+ 
+     while (p->fb_queue_len > 0) {
+@@ -596,6 +775,13 @@ static int preinit(struct vo *vo)
+         drmModeAtomicFree(request);
+         goto err;
+     }
++    ret = drm_object_set_property(request, atomic_ctx->drmprime_video_plane, "rotation",
++                                  p->rotate == 180 ? DRM_MODE_ROTATE_180 : DRM_MODE_ROTATE_0);
++    if (ret < 0 && p->rotate == 180) {
++        MP_ERR(drm, "Could not set rotation on video plane: %s\n", mp_strerror(ret));
++        drmModeAtomicFree(request);
++        goto err;
++    }
+     ret = drmModeAtomicCommit(drm->fd, request, DRM_MODE_ATOMIC_NONBLOCK, drm);
+     if (ret)
+         MP_WARN(vo, "Failed to commit DRM atomic request: %s\n", mp_strerror(ret));
+@@ -662,4 +848,9 @@ const struct vo_driver video_out_drm_omap = {
+     .wait_events = vo_drm_wait_events,
+     .wakeup = vo_drm_wakeup,
+     .priv_size = sizeof(struct priv),
++    .options = (const struct m_option[]) {
++        {"rotate", OPT_CHOICE(rotate, {"0", 0}, {"180", 180})},
++        {0},
++    },
++    .options_prefix = "drm-omap",
+ };

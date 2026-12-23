@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * IVA-HD / IPU nodes for an OMAP4430 board with 1 GB of RAM and a TWL6032.
+ *
+ * Modeled on omap4-panda-common.dtsi (Copyright (C) 2011-2013 Texas
+ * Instruments Incorporated). Changes: Copyright 2026 Minison434.
+ * Made with Claude, an AI model by Anthropic.
+ *
+ * NOT BOOTED IN THIS FORM. The hardware test used a decompiled device tree
+ * with the same properties edited in by hand.
+ *
+ * Include it at the end of your board .dts. The board must already include
+ * twl6032.dtsi (it defines the &vio label).
+ */
+
+/ {
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* vrings and vdev buffer shared by Linux and the IPU */
+		ipu_vring: ipu-vring@98800000 {
+			reg = <0x98800000 0x100000>;
+			no-map;
+		};
+
+		/* kept away from Linux for the IPU firmware I/O buffers */
+		ipu_iobufs: ipu-iobufs@b4000000 {
+			reg = <0xb4000000 0x5a00000>;
+			no-map;
+		};
+
+		/* CMA pool for the IPU firmware code and data */
+		ipu_memory: ipu-memory@9a000000 {
+			compatible = "shared-dma-pool";
+			reg = <0x9a000000 0x4000000>;
+			reusable;
+		};
+	};
+};
+
+&ipu {
+	status = "okay";
+	/* the order matters: the patched driver takes index 1 for the vrings */
+	memory-region = <&ipu_memory>, <&ipu_vring>, <&ipu_iobufs>;
+	ti,timers = <&timer3>;
+	ti,watchdog-timers = <&timer9>, <&timer11>;
+};
+
+&timer3 {
+	ti,timer-alwon;
+};
+
+/*
+ * TWL6032 SMPS "VIO" feeds VDD_IVA on this board. No Linux consumer claims it,
+ * so the kernel switches it off as unused a few seconds after boot.
+ */
+&vio {
+	regulator-always-on;
+	regulator-boot-on;
+};

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
+#
+# Out-of-tree rpmsg stack (core, ns, virtio bus, rpmsg_rpc) for Linux 7.1.5.
+# The target kernel has CONFIG_RPMSG / CONFIG_RPMSG_VIRTIO disabled, so
+# everything rpmsg-related is built here as modules.
+
+obj-m := rpmsg_core.o rpmsg_ns.o virtio_rpmsg_bus.o rpmsg_rpc.o
+
+# rpmsg_rpc.ko is a composite module; the main source is called
+# rpmsg_rpc_main.c so that no object has the same name as the module.
+rpmsg_rpc-y := rpmsg_rpc_main.o rpmsg_rpc_dmabuf.o rpmsg_rpc_sysfs.o
+
+# Our patched headers (include/linux/rpmsg.h, include/linux/rpmsg/virtio_rpmsg.h,
+# include/linux/rpmsg_rpc.h, include/uapi/linux/rpmsg_rpc.h) must win over
+# the stock <linux/rpmsg.h>. Kbuild puts $(LINUXINCLUDE) before ccflags-y,
+# so prepend our dir there as well; ccflags-y keeps the plain -I.
+LINUXINCLUDE := -I$(src)/include $(LINUXINCLUDE)
+ccflags-y := -I$(src)/include
+
+# Stock include/linux/rpmsg.h only declares the real API under
+# IS_ENABLED(CONFIG_RPMSG) (otherwise it emits -ENXIO stubs), but the
+# kernel config has RPMSG off: pretend it is a module for these objects.
+ccflags-y += -DCONFIG_RPMSG_MODULE=1

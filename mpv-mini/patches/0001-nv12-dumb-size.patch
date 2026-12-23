@@ -1,0 +1,20 @@
+vo_drm_omap: do not over-allocate NV12 dumb buffers
+
+License: LGPL-2.1-or-later, same as the patched file.
+Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
+SPDX-License-Identifier: LGPL-2.1-or-later
+---
+--- a/video/out/vo_drm_omap.c
++++ b/video/out/vo_drm_omap.c
+@@ -113,8 +113,9 @@
+         creq.bpp = 32;
+         break;
+     case IMGFMT_NV12:
+-        creq.width = 1;
+-        creq.height = fb->width * fb->height * 3 / 2;
++        // omapdrm aligns the pitch to 8 bytes: width = 1 made the buffer 8x too big
++        creq.width = fb->width;
++        creq.height = (fb->height * 3 + 1) / 2;
+         creq.bpp = 8;
+         break;
+     default:

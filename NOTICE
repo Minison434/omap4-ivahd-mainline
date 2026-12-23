@@ -1,0 +1,17 @@
+omap4-ivahd-mainline
+Copyright 2026 Minison434. Made with Claude, an AI model by Anthropic.
+Not affiliated with or endorsed by Anthropic.
+
+The copyright line above covers our own scripts, documentation, tests and our
+changes to third-party code. Third-party code keeps the copyright of its
+authors, see the file headers and THIRD-PARTY.md.
+
+Contains code derived from:
+- the Linux kernel (rpmsg, omap_remoteproc, omap4 device trees),
+- the Texas Instruments rpmsg_rpc driver,
+- patches against mpv / mpv-mini.
+
+Not affiliated with or endorsed by Texas Instruments, Samsung or the mpv,
+MobiAqua or postmarketOS projects.
+
+SPDX-License-Identifier: Apache-2.0 (this file)
